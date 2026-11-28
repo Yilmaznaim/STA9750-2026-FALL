@@ -1,7 +1,607 @@
+---
+title: "Mini-Project-3 *Where My People At?*"
+author: "Naim Yilmaz"
+date: last-modified
+date-format: "YYYY-MM-DD"
+format:
+  html:
+    code-fold: true
+    code-summary: "Show the code"
+execute:
+  warning: false
+  message: false
+---
 
-  ---
-  title: "Mini-Project Placeholder"
-  ---
-  
-  This is a placeholder for STA9750 Mini-Project 3. Check back soon for more!
-  
+## Intro
+
+For this project, I would like to look at where Turkish Americans live in NYC and across the rest of the US. Since I am one of those thousands of people it is really interesting to see where my people live at. So, we use ancestry data from the American Community Survey and combine it with NYC's PLUTO building data, so we can see how population connects to housin, building heigh and density in the city
+
+
+```{r setup}
+library(tidycensus)
+library(tidyverse)
+library(sf)
+library(gt)
+library(httr2)
+library(scales)
+
+# ---- Project constants ----
+data_dir <- "data/mp03"
+dir.create(data_dir, showWarnings = FALSE, recursive = TRUE)
+
+ACS_YEAR <- 2024
+TURKISH  <- "B04006_091"   # Estimate!!Total:!!Turkish
+TOTAL    <- "B01003_001"   # Total population
+NYC_COUNTIES <- c("005", "047", "061", "081", "085") # Bronx, Kings, New York, Queens, Richmond
+NYC_CRS <- 2263            # NY Long Island State Plane (feet)
+
+# ---- Shared styling ----
+BLUE  <- "#3459e6"
+LIGHT <- "#eef2fd"
+GREY  <- "#b8c2e0"
+
+theme_mp <- function() {
+  theme_minimal(base_size = 14) +
+    theme(plot.title.position = "plot",
+          plot.title = element_text(face = "bold"),
+          plot.caption = element_text(hjust = 0.5))
+}
+
+style_tbl <- function(g, note) {
+  g |>
+    opt_row_striping() |>
+    tab_style(style = list(cell_fill(color = BLUE),
+                           cell_text(color = "white", weight = "bold")),
+              locations = cells_column_labels()) |>
+    tab_options(table.font.size = px(14),
+                table.border.top.color = BLUE,
+                table.border.bottom.color = BLUE,
+                table.width = pct(100)) |>
+    tab_source_note(note) |>
+    tab_style(style = cell_text(align = "center", size = px(12)),
+              locations = cells_source_notes())
+}
+
+# ---- Cached ACS access: check locally, download and save only if missing ----
+get_acs_cached <- function(variables = NULL, table = NULL, geography, year, survey,
+                           state = NULL, county = NULL, geometry = FALSE,
+                           data_dir = "data/mp03") {
+  dir.create(data_dir, showWarnings = FALSE, recursive = TRUE)
+  ext <- if (geometry) "gpkg" else "csv"
+  key <- if (!is.null(table)) table else paste(unname(variables), collapse = "-")
+  fname <- file.path(data_dir, sprintf("acs_%s_%s_%s_%s_%s_%s.%s",
+    geography, year, survey, paste(state, collapse = ""),
+    paste(county, collapse = ""), key, ext))
+
+  if (!file.exists(fname)) {
+    args <- list(geography = geography, year = year, survey = survey,
+                 geometry = geometry)
+    if (!is.null(variables)) args$variables <- variables
+    if (!is.null(table))     args$table     <- table
+    if (!is.null(state))     args$state     <- state
+    if (!is.null(county))    args$county    <- county
+    dat <- do.call(get_acs, args)
+    if (geometry) write_sf(dat, fname) else write_csv(dat, fname)
+  }
+  if (geometry) read_sf(fname)
+  else read_csv(fname, show_col_types = FALSE,
+                col_types = cols(GEOID = col_character()))
+}
+
+# ---- Turn the long ACS format (one row per variable) into one row per place ----
+widen_acs <- function(x) {
+  is_sf <- inherits(x, "sf")
+  vals <- (if (is_sf) st_drop_geometry(x) else x) |>
+    select(GEOID, NAME, variable, estimate) |>
+    pivot_wider(names_from = variable, values_from = estimate)
+  if (!is_sf) return(vals)
+  x |>
+    distinct(GEOID, .keep_all = TRUE) |>
+    select(GEOID) |>
+    left_join(vals, by = "GEOID")
+}
+```
+
+### Task 0: Census API Key
+
+The Census API key is stored in our `.Renviron` file with `tidycensus::census_api_key(..., install = TRUE)`, so it never appears in this document.
+
+### Task 1: CBSA Population Breakdown
+
+Here we pull the total population and the Turkish ancestry population for every metro area (CBSA) from the latest ACS 5-year estimates.
+
+```{r task1}
+cbsa_pop <- get_acs_cached(
+  c(turkish = TURKISH, total = TOTAL),
+  geography = "cbsa", year = ACS_YEAR, survey = "acs5"
+)
+
+cbsa_wide <- widen_acs(cbsa_pop) |>
+  mutate(share = turkish / total)
+```
+
+### Task 2: NYC Tract Population Breakdown
+
+Next, we get the same two variables for every census tract in the five NYC boroughs, this time with the tract shapes (geometry) included.
+
+```{r task2}
+nyc_tracts_raw <- get_acs_cached(
+  c(turkish = TURKISH, total = TOTAL),
+  geography = "tract", year = ACS_YEAR, survey = "acs5",
+  state = "NY", county = NYC_COUNTIES, geometry = TRUE
+)
+
+nyc_tracts <- widen_acs(nyc_tracts_raw) |>
+  st_transform(NYC_CRS)
+```
+
+### Task 3: NYC Neighborhood Tabulation Areas
+
+We cannot use `tidycensus` for the NTA shapefile, so `load_nyc_nta()` downloads the zip file, unzips it, and reads the shapefile with `sf`. We use the NYC Open Data link because it stays the same when the city updates its files.
+
+```{r task3}
+nta_url <- "https://data.cityofnewyork.us/api/geospatial/9nt8-h7nd?method=export&format=Shapefile"
+
+load_nyc_nta <- function(data_dir = "data/mp03", url = nta_url) {
+  dir.create(data_dir, showWarnings = FALSE, recursive = TRUE)
+  zip_path   <- file.path(data_dir, "nynta2020.zip")
+  unzip_path <- file.path(data_dir, "nynta2020")
+
+  if (!file.exists(zip_path)) {
+    ok <- tryCatch(
+      download.file(url, destfile = zip_path, mode = "wb", quiet = TRUE),
+      error = function(e) NULL, warning = function(w) NULL
+    )
+    if (is.null(ok) || ok != 0) {
+      if (file.exists(zip_path)) file.remove(zip_path)
+      stop("NTA download failed. Delete data/mp03/nynta2020.zip and try again.")
+    }
+  }
+  if (!dir.exists(unzip_path)) unzip(zip_path, exdir = unzip_path)
+
+  shp <- list.files(unzip_path, pattern = "\\.shp$", recursive = TRUE, full.names = TRUE)[1]
+
+  read_sf(shp) |>
+    # the Open Data export uses lowercase column names, so standardize them first
+    rename_with(~ case_when(tolower(.x) == "nta2020" ~ "NTA2020",
+                            tolower(.x) == "ntaname" ~ "NTAName",
+                            tolower(.x) == "boroname" ~ "BoroName",
+                            TRUE ~ .x)) |>
+    select(any_of(c("BoroName", "NTA2020", "NTAName"))) |>  # drop columns we do not need
+    st_transform(NYC_CRS)
+}
+
+nta <- load_nyc_nta()
+```
+
+### Task 4: Aggregating Tracts to NTAs
+
+Census tracts and NTAs do not line up perfectly, so we assign each tract to the NTA it overlaps the most (using `st_join()` with `largest = TRUE`). Then we add up the population for each NTA and connect the totals back to the NTA shapes.
+
+```{r task4}
+tract_nta <- st_join(nyc_tracts, nta |> select(NTA2020),
+                     join = st_intersects, largest = TRUE)
+
+tract_lookup <- tract_nta |>
+  st_drop_geometry() |>
+  select(GEOID, NTA2020)
+
+nta_pop <- tract_nta |>
+  st_drop_geometry() |>
+  group_by(NTA2020) |>
+  summarise(total = sum(total, na.rm = TRUE),
+            turkish = sum(turkish, na.rm = TRUE),
+            .groups = "drop")
+
+nta_agg <- nta |>
+  left_join(nta_pop, by = "NTA2020") |>
+  mutate(total = replace_na(total, 0), turkish = replace_na(turkish, 0))
+```
+
+### Task 5: NYC PLUTO
+
+PLUTO is too big to download all at once, so we pull it in pages of 50,000 rows using `$limit` and `$offset`. When a page comes back with fewer rows than the limit, we know we reached the end. Then we combine the pages with `bind_rows()` and save everything as one csv.
+
+```{r task5}
+load_pluto <- function(data_dir = "data/mp03", limit = 50000) {
+  dir.create(data_dir, showWarnings = FALSE, recursive = TRUE)
+  fname <- file.path(data_dir, "pluto.csv")
+
+  if (!file.exists(fname)) {
+    base <- "https://data.cityofnewyork.us/resource/64uk-42ks.csv"
+    keep <- paste(c("bbl", "borough", "bct2020", "landuse", "lotarea", "bldgarea",
+                    "comarea", "resarea", "officearea", "retailarea",
+                    "numfloors", "numbldgs", "unitsres", "unitstotal"),
+                  collapse = ",")
+    pages <- list()
+    offset <- 0
+    repeat {
+      resp <- request(base) |>
+        req_url_query(`$select` = keep, `$limit` = limit,
+                      `$offset` = offset, `$order` = ":id") |>
+        req_retry(max_tries = 3) |>
+        req_perform()
+      page <- read_csv(I(resp_body_string(resp)), progress = FALSE,
+                       show_col_types = FALSE,
+                       col_types = cols(.default = col_character()))
+      pages[[length(pages) + 1]] <- page
+      if (nrow(page) < limit) break   # a short page means we reached the end
+      offset <- offset + limit
+      Sys.sleep(0.5)                  # be polite to the server
+    }
+    bind_rows(pages) |> write_csv(fname)
+  }
+
+  read_csv(fname, show_col_types = FALSE,
+           col_types = cols(.default = col_character())) |>
+    mutate(across(c(lotarea, bldgarea, comarea, resarea, officearea,
+                    retailarea, numfloors, numbldgs, unitsres, unitstotal),
+                  as.numeric))
+}
+
+pluto_raw <- load_pluto()
+```
+
+## Data Cleaning and Preparation
+
+In this section, we clean PLUTO so it can be matched with the census data. We treat missing floor areas and unit counts as zero. We also turn the `bct2020` tract code into a regular census GEOID by adding the New York State code (36) and the county code for each borough. After that, we add up the building data for each census tract.
+
+```{r cleaning}
+# borough digit in bct2020 -> county FIPS
+boro_fips <- c("1" = "061", "2" = "005", "3" = "047", "4" = "081", "5" = "085")
+
+pluto <- pluto_raw |>
+  mutate(
+    across(c(comarea, resarea, officearea, retailarea, unitsres, unitstotal),
+           ~ replace_na(.x, 0)),
+    GEOID = if_else(is.na(bct2020), NA_character_,
+                    paste0("36", unname(boro_fips[substr(bct2020, 1, 1)]),
+                           substr(bct2020, 2, 7)))
+  )
+
+# One row per census tract
+pluto_tract <- pluto |>
+  filter(!is.na(GEOID)) |>
+  group_by(GEOID) |>
+  summarise(office = sum(officearea), comarea = sum(comarea),
+            resarea = sum(resarea), units = sum(unitsres),
+            .groups = "drop")
+```
+
+## Data Integration and Initial Exploration
+
+### *NYC Buildings and Population*
+
+*1-)Which NYC census tract has the most office floor area?*
+
+```{r q1}
+q1 <- pluto_tract |>
+  slice_max(office, n = 5) |>
+  left_join(tract_lookup, by = "GEOID") |>
+  left_join(nta |> st_drop_geometry(), by = "NTA2020") |>
+  select(GEOID, NTAName, BoroName, office)
+
+q1 |>
+  gt() |>
+  tab_header(title = md("**Census Tracts with the Most Office Space**"),
+             subtitle = "Top five tracts by total office floor area") |>
+  cols_label(GEOID = "Tract", NTAName = "Neighborhood",
+             BoroName = "Borough", office = "Office Area (sq ft)") |>
+  fmt_number(office, decimals = 0) |>
+  style_tbl("Source: NYC PLUTO")
+```
+
+As we can see from the table, tract `r q1$GEOID[1]` in `r q1$NTAName[1]` (`r q1$BoroName[1]`) has the most office space in NYC, with about `r comma(round(q1$office[1]))` square feet. That is about `r round(q1$office[1] / q1$office[2], 1)` times the office space of the second tract on the list.
+
+*2-)Which NYC NTA has the most residential units?*
+
+```{r q2}
+q2 <- pluto_tract |>
+  inner_join(tract_lookup, by = "GEOID") |>
+  group_by(NTA2020) |>
+  summarise(units = sum(units), .groups = "drop") |>
+  left_join(nta |> st_drop_geometry(), by = "NTA2020") |>
+  slice_max(units, n = 5) |>
+  select(NTAName, BoroName, units)
+
+q2 |>
+  gt() |>
+  tab_header(title = md("**NTAs with the Most Residential Units**"),
+             subtitle = "Top five neighborhoods by number of residential units") |>
+  cols_label(NTAName = "Neighborhood", BoroName = "Borough",
+             units = "Residential Units") |>
+  fmt_number(units, decimals = 0) |>
+  style_tbl("Source: NYC PLUTO")
+```
+
+From the table, `r q2$NTAName[1]` (`r q2$BoroName[1]`) has the most residential units of any NTA, with about `r comma(round(q2$units[1]))`. `r q2$NTAName[2]` is second with `r comma(round(q2$units[2]))`.
+
+*3-)Which NYC census tract has the highest population density, measured per square foot of residential space? Does the answer change if we measure per residential unit?*
+
+```{r q3}
+dens <- nyc_tracts |>
+  st_drop_geometry() |>
+  inner_join(pluto_tract, by = "GEOID") |>
+  filter(total > 0, resarea > 0, units > 0) |>
+  mutate(pop_per_sqft = total / resarea,
+         pop_per_unit = total / units)
+
+top_sqft <- dens |> slice_max(pop_per_sqft, n = 1)
+top_unit <- dens |> slice_max(pop_per_unit, n = 1)
+
+dens |>
+  slice_max(pop_per_sqft, n = 5) |>
+  select(GEOID, total, resarea, pop_per_sqft, pop_per_unit) |>
+  gt() |>
+  tab_header(title = md("**Most Densely Populated Census Tracts**"),
+             subtitle = "Top five tracts by residents per square foot of residential space") |>
+  cols_label(GEOID = "Tract", total = "Population", resarea = "Residential Area (sq ft)",
+             pop_per_sqft = "People per sq ft", pop_per_unit = "People per Unit") |>
+  fmt_number(c(total, resarea), decimals = 0) |>
+  fmt_number(c(pop_per_sqft, pop_per_unit), decimals = 3) |>
+  style_tbl("Sources: ACS 2020-2024; NYC PLUTO")
+```
+
+When we measure per square foot of residential space, tract `r top_sqft$GEOID` is the densest. When we measure per residential unit, the densest tract is `r top_unit$GEOID`. `r if (top_sqft$GEOID == top_unit$GEOID) "So the answer does not change between the two measures." else "So the answer does change depending on which measure we use."` One thing to keep in mind is that tracts with very little residential space can look extremely dense, so we should read these top results carefully.
+
+### *Turkish Ancestry Across the United States*
+
+*4-)Which 5 metro areas, other than NYC, have the largest share of residents with Turkish ancestry?*
+
+```{r q4}
+# Small areas have tiny totals that make shares noisy, so we keep areas with at least 250,000 residents
+top5 <- cbsa_wide |>
+  filter(!str_detect(NAME, "New York-Newark"), total >= 250000, !is.na(share)) |>
+  slice_max(share, n = 5) |>
+  mutate(metro = str_remove(NAME, " (Metro|Micro) Area$"))
+
+top5 |>
+  mutate(metro = str_wrap(metro, 28)) |>
+  ggplot(aes(x = reorder(metro, share), y = share)) +
+  geom_col(fill = BLUE) +
+  geom_text(aes(label = percent(share, accuracy = 0.01)), hjust = -0.15, size = 4.5) +
+  coord_flip() +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.2)),
+                     labels = percent_format(accuracy = 0.01)) +
+  labs(title = "Top Five Non-NYC Metros by Turkish Ancestry Share",
+       x = NULL, y = "Share of residents reporting Turkish ancestry",
+       caption = "Source: ACS 2020-2024 5-year estimates (B04006)") +
+  theme_mp()
+```
+
+From the graph, `r top5$metro[1]` has the highest share of Turkish Americans outside NYC, at `r percent(top5$share[1], accuracy = 0.01)` of residents (about `r comma(top5$turkish[1])` people). `r top5$metro[2]` (`r percent(top5$share[2], accuracy = 0.01)`) and `r top5$metro[3]` (`r percent(top5$share[3], accuracy = 0.01)`) come next. All of these shares are small, which makes sense because Turkish Americans are a small group.
+
+*5-)How are ancestries distributed in a large non-NYC metro?*
+
+```{r q5}
+# Default is the top metro from question 4; change `chosen` to any metro in top5 to look at a different one
+chosen <- top5$NAME[1]
+chosen_clean <- str_remove(chosen, " (Metro|Micro) Area$")
+turk_chosen <- cbsa_wide |> filter(NAME == chosen) |> pull(turkish)
+
+b04006 <- get_acs_cached(table = "B04006", geography = "cbsa",
+                         year = ACS_YEAR, survey = "acs5")
+
+labels <- load_variables(ACS_YEAR, "acs5", cache = TRUE) |>
+  filter(str_starts(name, "B04006_")) |>
+  select(name, label)
+
+anc <- b04006 |>
+  filter(NAME == chosen) |>
+  left_join(labels, by = c("variable" = "name")) |>
+  mutate(ancestry = str_extract(label, "[^!]+$")) |>
+  filter(!str_detect(ancestry, ":$")) |>   # drop group subtotals
+  slice_max(estimate, n = 10)
+
+ggplot(anc, aes(x = reorder(ancestry, estimate), y = estimate)) +
+  geom_col(fill = BLUE) +
+  geom_text(aes(label = comma(estimate)), hjust = -0.15, size = 4) +
+  coord_flip() +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.2)), labels = comma) +
+  labs(title = paste("Most Common Ancestries in", chosen_clean),
+       x = NULL, y = "People reporting each ancestry",
+       caption = "Source: ACS 2020-2024 5-year estimates (B04006)") +
+  theme_mp()
+```
+
+In the `r chosen_clean` area, the most common ancestry in the graph is `r anc$ancestry[1]` with `r comma(anc$estimate[1])` people, followed by `r anc$ancestry[2]` and `r anc$ancestry[3]`. For comparison, about `r comma(turk_chosen)` people in this area report Turkish ancestry.
+
+*6-)What share of all US residents with Turkish ancestry live in New York, and what share live in other major metros?*
+
+```{r q6}
+us_turk <- get_acs_cached(c(turkish = TURKISH), geography = "us",
+                          year = ACS_YEAR, survey = "acs5")$estimate
+
+ny_state <- get_acs_cached(c(turkish = TURKISH), geography = "state", state = "NY",
+                           year = ACS_YEAR, survey = "acs5")$estimate
+
+nyc_turk <- sum(nyc_tracts$turkish, na.rm = TRUE)
+nyc_total <- sum(nyc_tracts$total, na.rm = TRUE)
+
+q6 <- bind_rows(
+  tibble(area = "New York City", turkish = nyc_turk),
+  tibble(area = "New York State (includes NYC)", turkish = ny_state),
+  top5 |> transmute(area = metro, turkish)
+) |>
+  mutate(pct_of_us = turkish / us_turk)
+
+q6 |>
+  gt() |>
+  tab_header(title = md("**Where Turkish Americans Live**"),
+             subtitle = "Share of all US residents with Turkish ancestry") |>
+  cols_label(area = "Area", turkish = "Turkish Ancestry",
+             pct_of_us = "% of US Turkish Americans") |>
+  fmt_number(turkish, decimals = 0) |>
+  fmt_percent(pct_of_us, decimals = 1) |>
+  style_tbl("Source: ACS 2020-2024 5-year estimates (B04006)")
+```
+
+The ACS estimates about `r comma(us_turk)` people with Turkish ancestry in the whole US. NYC alone has `r percent(nyc_turk / us_turk, accuracy = 0.1)` of them, and New York State has `r percent(ny_state / us_turk, accuracy = 0.1)`. The five other metros from question 4 have `r percent(sum(top5$turkish) / us_turk, accuracy = 0.1)` of them together.
+
+### *NYC Housing, Height, and Density*
+
+*7-)Is the relationship between population and housing across NYC tracts linear?*
+
+```{r q7}
+lin <- nyc_tracts |>
+  st_drop_geometry() |>
+  inner_join(pluto_tract, by = "GEOID") |>
+  filter(total > 0, units > 0)
+
+r2 <- summary(lm(total ~ units, data = lin))$r.squared
+
+ggplot(lin, aes(x = units, y = total)) +
+  geom_point(alpha = 0.3, color = BLUE) +
+  geom_smooth(method = "lm", se = FALSE, color = "firebrick") +
+  geom_smooth(method = "loess", se = FALSE, color = "black", linetype = "dashed") +
+  scale_x_continuous(labels = comma) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Population Rises with Housing Units Across NYC Tracts",
+       subtitle = "Red line: linear fit. Dashed line: loess curve.",
+       x = "Residential units in tract", y = "Tract population",
+       caption = "Sources: ACS 2020-2024; NYC PLUTO") +
+  theme_mp()
+```
+
+As we can see from the plot, tracts with more housing units tend to have more people. The linear fit has an R-squared of `r round(r2, 2)`, so the relationship is `r if (r2 > 0.7) "fairly close to linear" else "positive but not very close to a straight line"`. The dashed loess line shows how much the real pattern differs from the straight red line.
+
+*8-)Which NTAs have the tallest buildings?*
+
+```{r q8}
+q8 <- pluto |>
+  filter(!is.na(GEOID), !is.na(numfloors)) |>
+  inner_join(tract_lookup, by = "GEOID") |>
+  group_by(NTA2020) |>
+  summarise(max_floors = max(numfloors), avg_floors = mean(numfloors),
+            .groups = "drop") |>
+  left_join(nta |> st_drop_geometry(), by = "NTA2020") |>
+  slice_max(max_floors, n = 10) |>
+  select(NTAName, BoroName, max_floors, avg_floors)
+
+q8 |>
+  gt() |>
+  tab_header(title = md("**NTAs with the Tallest Buildings**"),
+             subtitle = "Top ten neighborhoods by the number of floors in their tallest building") |>
+  cols_label(NTAName = "Neighborhood", BoroName = "Borough",
+             max_floors = "Tallest Building (floors)", avg_floors = "Average Floors") |>
+  fmt_number(avg_floors, decimals = 1) |>
+  fmt_number(max_floors, decimals = 0) |>
+  style_tbl("Source: NYC PLUTO")
+```
+
+From the table, the tallest building in NYC is in `r q8$NTAName[1]` (`r q8$BoroName[1]`), at `r q8$max_floors[1]` floors. `r sum(q8$BoroName == "Manhattan")` of the 10 NTAs on the list are in Manhattan. Even in `r q8$NTAName[1]`, the average building has only about `r round(q8$avg_floors[1], 1)` floors.
+
+*9-)How does population density vary across NYC?*
+
+```{r q9}
+nyc_dens <- nyc_tracts |>
+  mutate(area_sqmi = as.numeric(st_area(st_geometry(nyc_tracts))) / 27878400,
+         density = total / area_sqmi)
+
+dens_top <- nyc_dens |> st_drop_geometry() |> slice_max(density, n = 1)
+dens_median <- median(nyc_dens$density, na.rm = TRUE)
+
+# Median tract density by borough (county code is digits 3-5 of the GEOID)
+boro_dens <- nyc_dens |>
+  st_drop_geometry() |>
+  mutate(boro = recode(substr(GEOID, 3, 5), "005" = "Bronx", "047" = "Brooklyn",
+                       "061" = "Manhattan", "081" = "Queens", "085" = "Staten Island")) |>
+  group_by(boro) |>
+  summarise(median_density = median(density, na.rm = TRUE), .groups = "drop") |>
+  arrange(desc(median_density))
+
+ggplot(nyc_dens) +
+  geom_sf(aes(fill = density), color = NA) +
+  scale_fill_viridis_c(trans = "sqrt", labels = comma, name = "People per\nsq. mile") +
+  labs(title = "Population Density by Census Tract in NYC",
+       caption = "Source: ACS 2020-2024 5-year estimates") +
+  theme_void(base_size = 14) +
+  theme(plot.title = element_text(face = "bold"),
+        plot.caption = element_text(hjust = 0.5))
+```
+
+The map shows that population density changes a lot from one part of the city to another. The median tract has about `r comma(round(dens_median))` people per square mile, while the densest tract, `r dens_top$GEOID`, has about `r comma(round(dens_top$density))`. By borough, `r boro_dens$boro[1]` has the highest median tract density and `r boro_dens$boro[nrow(boro_dens)]` has the lowest.
+
+*10-)How many New Yorkers live in areas that are primarily commercial?*
+
+```{r q10}
+# A tract is "primarily commercial" if commercial floor area is more than half of its
+# commercial plus residential floor area
+comm <- nyc_tracts |>
+  st_drop_geometry() |>
+  inner_join(pluto_tract, by = "GEOID") |>
+  mutate(comm_share = comarea / (comarea + resarea)) |>
+  filter(!is.na(comm_share))
+
+comm_pop <- comm |> filter(comm_share > 0.5) |> summarise(p = sum(total, na.rm = TRUE)) |> pull(p)
+comm_tracts <- sum(comm$comm_share > 0.5)
+```
+
+We call a tract primarily commercial when more than half of its commercial and residential floor area is commercial. With this definition, `r comma(comm_pop)` New Yorkers (`r percent(comm_pop / nyc_total, accuracy = 0.1)` of the city) live in one of `r comm_tracts` primarily commercial tracts.
+
+## Deliverable: Atlas of American Communities Entry
+
+```{r facts}
+nyc_total_pct <- nyc_turk / nyc_total
+
+top_nta <- nta_agg |>
+  st_drop_geometry() |>
+  slice_max(turkish, n = 3)
+
+top_metro <- top5 |> slice(1)
+
+us_states <- get_acs_cached(c(turkish = TURKISH, total = TOTAL),
+                            geography = "state", year = ACS_YEAR, survey = "acs5",
+                            geometry = TRUE) |>
+  widen_acs() |>
+  mutate(share = turkish / total)
+
+top_states <- us_states |>
+  st_drop_geometry() |>
+  slice_max(turkish, n = 3)
+```
+
+## Turkish Americans: From the **Bosphorus** to the Boroughs
+
+Turkish immigration is a lot smaller than many other group of people in this map, but it has been steady. A small number of people came from later Ottoman Empire in the late 1800s and early 1900s. After the 1965 immigration and nationality act ended, more students and engineers and business owner started coming into US. Many people followed jobs and colleges and NY, which has welcomed newcomers from easter Mediterranean for generations, became a natural place to settle. 
+
+The numbers that we found show how oncentrated this community is. THE 2020-2024 ACS counts about 18,442 New Yorkes who report Turkish ancestry, which is 0.22% of the city's population. That is 7.2% of all Turkish Americans in the US, and New York State has total of 14.1% Turkish population. In the city, the biggest concentration is in Upper East Side-Yorkville, almost 809 residents, followed by Sheepshead Bay and Manhattan beach area. 
+
+Outside of NYC, Turkish people share is highest in the Trenton-Princeton, NJ area where about 0.28% of residents report Turkish ancestry. Across the US, the states with the most Turkish American are in NY, CA, and NJ. 
+
+Finally, we can say that Turkish community in US is small group of people in most of the places so there might be big margins of errors. The map below show general patterns. On the other hand, Ancestry is also self reported so it includes people who identify with Turkish heritage, not only people who were born in Turkiye.
+
+
+```{r map1}
+ggplot(nta_agg) +
+  geom_sf(aes(fill = turkish), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(option = "magma", direction = -1, labels = comma,
+                       name = "Turkish\nancestry") +
+  labs(title = "Turkish Ancestry by NYC Neighborhood",
+       caption = "Source: ACS 2020-2024 (B04006), aggregated from census tracts to NTAs") +
+  theme_void(base_size = 14) +
+  theme(plot.title = element_text(face = "bold"),
+        plot.caption = element_text(hjust = 0.5))
+```
+
+```{r map2}
+us_states_map <- tigris::shift_geometry(us_states)   # moves Alaska and Hawaii next to the lower 48
+
+ggplot(us_states_map) +
+  geom_sf(aes(fill = share), color = "white", linewidth = 0.2) +
+  scale_fill_viridis_c(option = "magma", direction = -1,
+                       labels = percent_format(accuracy = 0.01),
+                       name = "Share with\nTurkish ancestry") +
+  labs(title = "Turkish Ancestry as a Share of State Population",
+       caption = "Source: ACS 2020-2024 5-year estimates (B04006)") +
+  theme_void(base_size = 14) +
+  theme(plot.title = element_text(face = "bold"),
+        plot.caption = element_text(hjust = 0.5))
+```
+
+::: {.callout-note}
+## AI Usage Statement
+
+Claude (Anthropic) was used to help write the code in this project.
+:::
+:::
