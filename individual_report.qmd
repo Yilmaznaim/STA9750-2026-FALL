@@ -1,0 +1,630 @@
+---
+title: "Where Homeless Households Come From, and Where They Are Sheltered"
+subtitle: "Individual report, Specific Question 2 (STA 9750, Fall 2026)"
+author: "Naim Yilmaz"
+date: today
+engine: knitr
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    code-tools: true
+    fig-width: 8
+    fig-height: 5.5
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| code-summary: "Packages and constants"
+
+required_pkgs <- c("tidyverse", "sf", "glue", "gt", "scales", "ggrepel")
+missing_pkgs  <- setdiff(required_pkgs, rownames(installed.packages()))
+if (length(missing_pkgs) > 0) {
+  install.packages(missing_pkgs, repos = "https://cloud.r-project.org")
+}
+invisible(lapply(required_pkgs, library, character.only = TRUE))
+sf_use_s2(FALSE)
+
+SOCRATA_BASE <- "https://data.cityofnewyork.us/resource/"
+DATASETS <- list(
+  origin     = "ur7y-ziyb",
+  shelter    = "veav-vj3r",
+  population = "xi7c-iiu2"
+)
+BOUNDARY_URL <- "https://data.cityofnewyork.us/api/geospatial/5crt-au7u?method=export&format=GeoJSON"
+
+BOROUGHS <- c("Manhattan", "Bronx", "Brooklyn", "Queens", "Staten Island")
+
+SNAPSHOT     <- as.Date("2026-09-30")
+LQ_EXPORTER  <- 0.8
+LQ_ABSORBER  <- 1 / LQ_EXPORTER
+N_SIMS       <- 1000
+SEED         <- 9750
+
+FACILITY_LABELS <- c(
+  adult_family_comm_hotel     = "Adult family (hotel)",
+  adult_family_shelter        = "Adult family (shelter)",
+  adult_shelter               = "Single adult (shelter)",
+  adult_shelter_comm_hotel    = "Single adult (hotel)",
+  family_cluster              = "Family cluster",
+  family_with_children_comm   = "Family with children (hotel)",
+  family_with_chidren_shelter = "Family with children (shelter)"
+)
+```
+
+## 1. Motivation, question and prior work
+
+All over the world, housing is one of the biggest problems, and every place has its own approach to homelessness. New York City is one of those places. As a team, we felt this is a huge problem for our city. NYC has a serious housing problem, and it shelters almost every household that asks for help, which makes the shelter system the city's main response to homelessness. That is why we decided to focus on homelessness in NYC. For my part, I focused on this specific question: "Where do homeless households come from, and where are they sheltered?" The main idea behind this question is to see which community districts "export" homelessness and which "absorb" it.
+
+A 2023 [audit by the NYC Comptroller](https://comptroller.nyc.gov/newsroom/new-york-city-fails-to-comply-with-fair-share-requirements-for-city-services-and-facilities-new-audit-analysis-by-comptroller-lander-reveals/) found that 67 of 166 shelter sites were placed in districts that already had a high number of beds, and that some districts host up to 100 times more beds than others. So, finding the right amount of shelter capacity is important for the homelessness system in New York City, and to find the right strategy I decided to focus on where these people come from and where they are sheltered.
+
+
+## 2. Data
+
+I used four public data sets from NYC Open Data, all pulled directly in R.
+
+- **Prior address** (DHS, "Associated Address by Borough and Community District"). Monthly counts of shelter residents by the borough and community district of their last address before entering shelter, from April 2017.
+- **Shelter census** (DHS, "Individual Census by Borough, Community District, and Facility Type"). Monthly counts of individuals sheltered in each district, split across seven facility types, from July 2018.
+- **Boundaries** (DCP community district polygons), keyed by `BoroCD`.
+- **Population** (DCP Population Division, decennial census). The latest year available in this table is 2010.
+
+The first two tables are records from the Department of Homeless Services. The population part is Census data that the Department of City Planning publishes. Most of the analysis uses the latest month, September 30, 2026.
+
+```{r}
+#| label: functions
+#| code-summary: "Helper functions"
+
+fetch_socrata <- function(dataset_id, limit = 50000, cache_dir = "data", retries = 3) {
+  dir.create(cache_dir, showWarnings = FALSE, recursive = TRUE)
+  cache_file <- file.path(cache_dir, glue("{dataset_id}.csv"))
+
+  if (!file.exists(cache_file)) {
+    url <- glue("{SOCRATA_BASE}{dataset_id}.csv?$limit={limit}")
+    old_opts <- options(timeout = 300)
+    on.exit(options(old_opts), add = TRUE)
+
+    ok <- FALSE
+    for (attempt in seq_len(retries)) {
+      ok <- tryCatch({
+        download.file(url, cache_file, mode = "wb", quiet = TRUE)
+        TRUE
+      }, error = function(e) FALSE, warning = function(w) FALSE)
+      if (ok) break
+      Sys.sleep(2 * attempt)
+    }
+    if (!ok) {
+      unlink(cache_file)
+      stop(glue("Could not download {dataset_id} after {retries} tries."))
+    }
+  }
+
+  read_csv(cache_file, guess_max = limit, show_col_types = FALSE)
+}
+
+classify_origin <- function(origin_raw) {
+  origin_raw |>
+    mutate(
+      report_date        = as.Date(report_date),
+      community_district = as.character(community_district),
+      origin_group = case_when(
+        borough %in% BOROUGHS & community_district != "Unknown CD" ~ "Mapped to a community district",
+        borough %in% BOROUGHS                                      ~ "Borough known, district unknown",
+        borough == "No Verifiable Associated NYC Address"          ~ "No verifiable NYC address",
+        TRUE                                                       ~ "Unknown prior address (not a shelter)"
+      )
+    )
+}
+
+reshape_shelter <- function(shelter_raw) {
+  shelter_raw |>
+    mutate(report_date = as.Date(report_date)) |>
+    pivot_longer(
+      cols = all_of(names(FACILITY_LABELS)),
+      names_to = "facility_code", values_to = "people", values_drop_na = TRUE
+    ) |>
+    mutate(
+      facility = unname(FACILITY_LABELS[facility_code]),
+      cd       = as.integer(community_districts)
+    ) |>
+    select(report_date, borough, cd, facility, people)
+}
+
+compute_district_measures <- function(cd_tbl) {
+  cd_tbl |>
+    mutate(
+      origin_share  = origin    / sum(origin)    * 100,
+      shelter_share = sheltered / sum(sheltered) * 100,
+      gap_pp        = shelter_share - origin_share,
+      lq            = shelter_share / origin_share,
+      role = case_when(
+        is.na(lq)         ~ "No activity",
+        lq < LQ_EXPORTER  ~ "Exporter",
+        lq > LQ_ABSORBER  ~ "Absorber",
+        TRUE              ~ "Balanced"
+      ),
+      origin_rate  = origin    / pop2010 * 1000,
+      shelter_rate = sheltered / pop2010 * 1000
+    )
+}
+
+get_boundaries <- function(path = "data/nycd.geojson") {
+  if (!file.exists(path)) {
+    dir.create(dirname(path), showWarnings = FALSE, recursive = TRUE)
+    download.file(BOUNDARY_URL, path, mode = "wb", quiet = TRUE)
+  }
+  st_read(path, quiet = TRUE) |> st_make_valid()
+}
+
+fmt_n <- function(x) comma(round(x))
+```
+
+```{r}
+#| label: acquire
+#| code-summary: "Download the data"
+
+origin_raw     <- fetch_socrata(DATASETS$origin)
+shelter_raw    <- fetch_socrata(DATASETS$shelter)
+population_raw <- fetch_socrata(DATASETS$population, limit = 100)
+
+origin_cls   <- classify_origin(origin_raw)
+shelter_long <- reshape_shelter(shelter_raw)
+
+population <- population_raw |>
+  transmute(borough, cd = as.integer(cd_number), cd_name, pop2010 = `_2010_population`) |>
+  mutate(short_name = str_split_i(cd_name, ",", 1),
+         label      = glue("{short_name} ({borough} {cd})"))
+```
+
+```{r}
+#| label: snapshot
+#| code-summary: "Build the September 2026 district table"
+
+origin_snap  <- origin_cls   |> filter(report_date == SNAPSHOT)
+shelter_snap <- shelter_long |> filter(report_date == SNAPSHOT, borough %in% BOROUGHS)
+
+origin_cd <- origin_snap |>
+  filter(origin_group == "Mapped to a community district") |>
+  transmute(borough, cd = as.integer(community_district), origin = individuals)
+
+shelter_cd <- shelter_snap |>
+  group_by(borough, cd) |>
+  summarise(sheltered = sum(people), .groups = "drop")
+
+cd_tbl <- full_join(origin_cd, shelter_cd, by = c("borough", "cd")) |>
+  replace_na(list(origin = 0, sheltered = 0)) |>
+  left_join(population, by = c("borough", "cd")) |>
+  compute_district_measures()
+
+stopifnot(nrow(cd_tbl) == 59, !anyNA(cd_tbl$pop2010))
+
+unknown_tbl <- origin_snap |>
+  filter(origin_group == "Borough known, district unknown") |>
+  group_by(borough) |>
+  summarise(unknown = sum(individuals), .groups = "drop")
+
+group_totals <- origin_snap |>
+  group_by(origin_group) |>
+  summarise(people = sum(individuals), .groups = "drop")
+get_group <- function(g) group_totals$people[group_totals$origin_group == g]
+
+n_total     <- sum(origin_snap$individuals)
+n_mapped    <- get_group("Mapped to a community district")
+n_unk_cd    <- get_group("Borough known, district unknown")
+n_noverif   <- get_group("No verifiable NYC address")
+pct_mapped  <- n_mapped / n_total * 100
+n_sheltered <- sum(cd_tbl$sheltered)
+n_role      <- function(r) sum(cd_tbl$role == r)
+```
+
+## 3. Data quality
+
+Since I use two different DHS tables, I first checked that they count about the same people.
+
+```{r}
+#| label: fig-recon
+#| fig-cap: "Difference between the monthly totals of the two DHS tables (shelter census minus prior-address table, as a percent of the prior-address total)."
+
+monthly_totals <- full_join(
+  origin_cls   |> group_by(report_date) |> summarise(prior_address = sum(individuals)),
+  shelter_long |> group_by(report_date) |> summarise(shelter_census = sum(people)),
+  by = "report_date"
+) |>
+  filter(!is.na(prior_address), !is.na(shelter_census)) |>
+  mutate(diff_pct = (shelter_census - prior_address) / prior_address * 100)
+
+ggplot(monthly_totals, aes(report_date, diff_pct)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_line(color = "#1f4e8c", linewidth = 0.8) +
+  labs(x = NULL, y = "Difference (%)") +
+  theme_minimal(base_size = 12)
+```
+
+Across `r nrow(monthly_totals)` months, the biggest gap between the two tables is `r round(max(abs(monthly_totals$diff_pct)), 1)`% and the typical gap is `r round(median(abs(monthly_totals$diff_pct)), 2)`% (@fig-recon).
+
+```{r}
+#| label: fig-mapped
+#| fig-cap: "Share of shelter residents whose prior address maps to a community district, by month."
+
+mapped_share <- origin_cls |>
+  group_by(report_date) |>
+  summarise(pct_mapped = sum(individuals[origin_group == "Mapped to a community district"]) /
+                         sum(individuals) * 100)
+
+ggplot(mapped_share, aes(report_date, pct_mapped)) +
+  geom_line(color = "#1f4e8c", linewidth = 0.8) +
+  scale_y_continuous(limits = c(0, 100), labels = label_percent(scale = 1)) +
+  labs(x = NULL, y = "Residents with a mappable district") +
+  theme_minimal(base_size = 12)
+```
+
+The bigger problem is missing addresses. In September 2026, only `r round(pct_mapped)`% of residents (`r fmt_n(n_mapped)` of `r fmt_n(n_total)`) can be placed in a district (@fig-mapped). Another `r fmt_n(n_unk_cd)` have a borough but no district, and `r fmt_n(n_noverif)` have no verifiable NYC address.
+
+## 4. Exploratory analysis
+
+New York City's homelessness is not spread out evenly. Most of the people who end up in the shelter system come from just a handful of districts, and most of the shelter spaces sit in a handful of areas too. In other words, the places where the most people lose their homes are often the same places carrying the most shelters. That does not mean people stay in their own neighborhood. 
+
+```{r}
+#| label: fig-top10
+#| fig-cap: "The ten districts with the most residents who came from there (left) and the ten with the most residents sheltered there (right), September 2026."
+
+top10 <- bind_rows(
+  cd_tbl |> slice_max(origin,    n = 10) |> transmute(label, people = origin,    panel = "Came from here"),
+  cd_tbl |> slice_max(sheltered, n = 10) |> transmute(label, people = sheltered, panel = "Sheltered here")
+) |>
+  mutate(panel = factor(panel, levels = c("Came from here", "Sheltered here")),
+         key   = fct_reorder(paste(label, panel, sep = "___"), people))
+
+ggplot(top10, aes(people, key, fill = panel)) +
+  geom_col(width = 0.7, show.legend = FALSE) +
+  facet_wrap(~ panel, scales = "free_y") +
+  scale_y_discrete(labels = function(x) sub("___.*", "", x)) +
+  scale_x_continuous(labels = comma, expand = expansion(mult = c(0, 0.08))) +
+  scale_fill_manual(values = c("Came from here" = "#8fa9c9", "Sheltered here" = "#1f3a5f")) +
+  labs(x = "Residents", y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.major.y = element_blank(), strip.text = element_text(face = "bold"))
+```
+
+```{r}
+#| label: overlap
+top_n_districts <- function(df, col, n = 10) df |> slice_max({{ col }}, n = n) |> pull(label)
+top_origin  <- top_n_districts(cd_tbl, origin)
+top_shelter <- top_n_districts(cd_tbl, sheltered)
+overlap     <- length(intersect(top_origin, top_shelter))
+share_top   <- function(col) sum(sort(col, decreasing = TRUE)[1:10]) / sum(col) * 100
+```
+
+`r overlap` districts are on both top ten lists (@fig-top10). These neighborhoods deal with homelessness twice: first when their residents lose their homes, and again when the city opens shelters there. We expected the two lists to look more different, but they didn't. A small number of neighborhoods are carrying a big part of the city's shelter system.
+
+```{r}
+#| label: fig-mix
+#| fig-cap: "Facility mix in five of the largest host districts (percent of residents sheltered)."
+
+focus <- tribble(
+  ~borough,    ~cd,
+  "Queens",     12L,
+  "Queens",      1L,
+  "Manhattan",   5L,
+  "Brooklyn",   16L,
+  "Bronx",       4L
+)
+
+mix_tbl <- shelter_snap |>
+  inner_join(focus, by = c("borough", "cd")) |>
+  left_join(select(population, borough, cd, label), by = c("borough", "cd")) |>
+  group_by(label) |>
+  mutate(pct = people / sum(people) * 100) |>
+  ungroup() |>
+  mutate(facility = factor(facility, levels = unname(FACILITY_LABELS)))
+
+hotel_share <- mix_tbl |>
+  group_by(label) |>
+  summarise(hotel = sum(pct[str_detect(as.character(facility), "hotel")]), .groups = "drop")
+get_hotel <- function(b, d) {
+  lab <- filter(population, borough == b, cd == d)$label
+  hotel_share$hotel[hotel_share$label == lab]
+}
+city_hotel <- sum(shelter_snap$people[str_detect(shelter_snap$facility, "hotel")]) /
+              sum(shelter_snap$people) * 100
+
+ggplot(mix_tbl, aes(label, pct, fill = facility)) +
+  geom_col(width = 0.7) +
+  coord_flip() +
+  scale_fill_brewer(palette = "Set2", name = NULL) +
+  labs(x = NULL, y = "% of residents sheltered in district") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom", panel.grid.major.y = element_blank())
+```
+
+The busiest shelter areas are not all the same, though. In Jamaica, `r round(get_hotel("Queens", 12))`% of shelter residents are staying in hotels. In Astoria it is `r round(get_hotel("Queens", 1))`%, and in Midtown `r round(get_hotel("Manhattan", 5))`%, while the citywide number is `r round(city_hotel)`%. Brownsville and Highbridge are different, since most of their residents are in regular shelter buildings (@fig-mix). So, two districts can have high shelter numbers for very different reasons.
+
+This matters because hotels can open and close quickly, while shelter buildings usually stay for years. That may help explain why Queens grew so fast and passed the Bronx after 2018. It also means these numbers could look very different in a few years.
+
+Counts and top ten lists only tell part of the story. They don't show whether a district shelters more people than it sends, or fewer. In the next section, we compare each district's share of origins with its share of shelter residents and then adjust for population so large and small districts can be compared fairly.
+
+## 5. Analysis
+
+### 5.1 Measures
+
+For each district, I compare two numbers: what share of homeless residents came from there, and what share are sheltered there. I also divide the shelter share by the origin share to get a ratio (the location quotient, LQ), and then I sort the districts into three groups: exporters, absorbers and balanced. A district is an **exporter** if its LQ is below 0.8, an **absorber** if it is above 1.25, and **balanced** in between.
+
+### 5.2 Which districts export and which absorb?
+
+```{r}
+#| label: tbl-extremes
+#| tbl-cap: "The six largest exporters and absorbers by share gap, September 2026."
+
+extremes <- bind_rows(
+  cd_tbl |> slice_min(gap_pp, n = 6) |> mutate(Group = "Exporters"),
+  cd_tbl |> slice_max(gap_pp, n = 6) |> mutate(Group = "Absorbers")
+)
+
+extremes |>
+  transmute(Group, District = label,
+            `Came from here` = origin, `Sheltered here` = sheltered,
+            `Origin share (%)` = origin_share, `Shelter share (%)` = shelter_share,
+            LQ = lq) |>
+  gt(groupname_col = "Group") |>
+  fmt_number(columns = c(`Came from here`, `Sheltered here`), decimals = 0) |>
+  fmt_number(columns = c(`Origin share (%)`, `Shelter share (%)`, LQ), decimals = 1)
+```
+
+```{r}
+#| label: fig-map
+#| fig-cap: "Share of residents sheltered in each community district minus share who came from it (percentage points, September 2026). Orange districts send more than they house; blue districts house more than they send. The scale is capped at ±3 points."
+
+cd_sf  <- get_boundaries()
+id_col <- names(cd_sf)[str_detect(tolower(names(cd_sf)), "boro_?cd")][1]
+
+map_df <- cd_sf |>
+  mutate(boro_cd = as.integer(.data[[id_col]])) |>
+  left_join(mutate(cd_tbl, boro_cd = match(borough, BOROUGHS) * 100L + cd), by = "boro_cd")
+
+label_ids <- bind_rows(slice_min(cd_tbl, gap_pp, n = 2), slice_max(cd_tbl, gap_pp, n = 3)) |>
+  mutate(boro_cd = match(borough, BOROUGHS) * 100L + cd) |>
+  pull(boro_cd)
+
+label_sf  <- map_df |> filter(boro_cd %in% label_ids)
+label_xy  <- st_coordinates(st_point_on_surface(label_sf))
+label_df  <- st_drop_geometry(label_sf) |>
+  mutate(x = label_xy[, 1], y = label_xy[, 2], side = if_else(gap_pp > 0, "right", "left"))
+
+arrow_style <- arrow(length = unit(0.012, "npc"), type = "closed")
+
+ggplot(map_df) +
+  geom_sf(aes(fill = gap_pp), color = "white", linewidth = 0.15) +
+  geom_label_repel(data = filter(label_df, side == "left"),
+                   aes(x, y, label = short_name), xlim = c(NA, -74.27), hjust = 1,
+                   direction = "y", size = 3.6, fontface = "bold", color = "#b34700",
+                   fill = "white", segment.color = "grey30", min.segment.length = 0,
+                   arrow = arrow_style, seed = 1, inherit.aes = FALSE) +
+  geom_label_repel(data = filter(label_df, side == "right"),
+                   aes(x, y, label = short_name), xlim = c(-73.66, NA), hjust = 0,
+                   direction = "y", size = 3.6, fontface = "bold", color = "#15527f",
+                   fill = "white", segment.color = "grey30", min.segment.length = 0,
+                   arrow = arrow_style, seed = 1, inherit.aes = FALSE) +
+  scale_fill_gradient2(
+    low = "#d95f02", mid = "#f7f7f7", high = "#1f77b4", midpoint = 0,
+    limits = c(-3, 3), oob = squish, na.value = "grey85", name = NULL,
+    breaks = c(-3, 0, 3),
+    labels = c("Sends more\nthan it shelters", "Balanced", "Shelters more\nthan it sends"),
+    guide = guide_colorbar(barwidth = unit(7, "cm"), barheight = unit(0.4, "cm"), ticks = FALSE)
+  ) +
+  coord_sf(xlim = c(-75.0, -73.15), expand = FALSE, clip = "off") +
+  theme_void(base_size = 13) +
+  theme(legend.position = "bottom")
+```
+
+So, I found that of the 59 districts, `r n_role("Exporter")` are exporters, `r n_role("Absorber")` are absorbers and `r n_role("Balanced")` are balanced (@tbl-extremes, @fig-map). The largest exporters by gap are East New York and Highbridge, followed by Battery Park City–Tribeca, Wakefield and Washington Heights. The largest absorber is Jamaica: `r round(filter(cd_tbl, borough == "Queens", cd == 12)$shelter_share, 1)`% of everyone sheltered in the city is sheltered there, but only `r round(filter(cd_tbl, borough == "Queens", cd == 12)$origin_share, 1)`% of residents came from there. Astoria and Jackson Heights in Queens, Brownsville and Park Slope in Brooklyn, and the Upper West Side also absorb far more than they send.
+
+```{r}
+#| label: tbl-boroughs
+#| tbl-cap: "Borough shares and location quotients, September 2026. The last column adds residents whose borough is known but whose district is not."
+
+borough_tbl <- cd_tbl |>
+  group_by(borough) |>
+  summarise(origin = sum(origin), sheltered = sum(sheltered), .groups = "drop") |>
+  left_join(unknown_tbl, by = "borough") |>
+  mutate(
+    origin_share_mapped = origin / sum(origin) * 100,
+    origin_share_known  = (origin + unknown) / sum(origin + unknown) * 100,
+    shelter_share       = sheltered / sum(sheltered) * 100,
+    lq_mapped           = shelter_share / origin_share_mapped,
+    lq_known            = shelter_share / origin_share_known
+  )
+
+borough_tbl |>
+  transmute(Borough = borough,
+            `Origin share, mapped (%)` = origin_share_mapped,
+            `Origin share, borough known (%)` = origin_share_known,
+            `Shelter share (%)` = shelter_share,
+            `LQ, mapped` = lq_mapped, `LQ, borough known` = lq_known) |>
+  gt() |>
+  fmt_number(columns = -Borough, decimals = 2)
+```
+
+At the borough level, Queens holds `r round(filter(borough_tbl, borough == "Queens")$shelter_share)`% of sheltered residents but only `r round(filter(borough_tbl, borough == "Queens")$origin_share_mapped)`% of people registered as origins (@tbl-boroughs). The Bronx is the opposite in that case. But, as we can see, Brooklyn is close to balanced overall.
+
+### 5.3 Rates per resident
+
+Shares can be misleading because districts differ a lot in size. A large district will naturally send and shelter more people easily because more people live in that area. To make a fair comparison, I divide each district's numbers by its own population. This gives a rate per 1,000 residents, which shows how heavy the need and load really are for the people who live in each area, whatever the district size.
+
+```{r}
+#| label: tbl-rates
+#| tbl-cap: "Districts with the highest shelter populations per 1,000 residents (2010 population)."
+
+cd_tbl |>
+  slice_max(shelter_rate, n = 8) |>
+  transmute(District = label, `Residents (2010)` = pop2010,
+            `Came from here, per 1,000` = origin_rate,
+            `Sheltered here, per 1,000` = shelter_rate) |>
+  gt() |>
+  fmt_number(columns = `Residents (2010)`, decimals = 0) |>
+  fmt_number(columns = c(`Came from here, per 1,000`, `Sheltered here, per 1,000`), decimals = 1)
+```
+
+Across the city, we can see that a few neighborhoods clearly carry more than their share. Brownsville is the most obvious example (@tbl-rates). For a neighborhood of that size, a lot of people have lost their homes in that area, and a lot of people are being sheltered there too.
+
+### 5.4 Sensitivity to the unmapped residents
+
+The biggest concern that we found during our research was the unmapped residents. There were `r fmt_n(n_unk_cd)` residents with a known borough but no district. So, to see whether this could change our findings, we ran a simulation. We randomly placed each of these residents into districts within their own borough, based on where the mapped residents in that borough came from. We repeated this `r fmt_n(N_SIMS)` times and recalculated each district every time.
+
+```{r}
+#| label: sensitivity
+#| code-summary: "Monte Carlo sensitivity analysis"
+
+simulate_roles <- function(cd_tbl, unknown_tbl, n_sims = N_SIMS) {
+  total_sheltered <- sum(cd_tbl$sheltered)
+
+  one_draw <- function() {
+    drawn <- cd_tbl |>
+      group_by(borough) |>
+      mutate(
+        weights = rgamma(n(), shape = origin + 1),
+        extra   = as.vector(rmultinom(
+          1, size = unknown_tbl$unknown[unknown_tbl$borough == first(borough)],
+          prob = weights / sum(weights)))
+      ) |>
+      ungroup()
+    origin_sim <- drawn$origin + drawn$extra
+    (drawn$sheltered / total_sheltered) / (origin_sim / sum(origin_sim))
+  }
+
+  lq_matrix <- replicate(n_sims, one_draw())
+  tibble(
+    borough    = cd_tbl$borough,
+    cd         = cd_tbl$cd,
+    p_exporter = rowMeans(lq_matrix < LQ_EXPORTER),
+    p_absorber = rowMeans(lq_matrix > LQ_ABSORBER)
+  )
+}
+
+set.seed(SEED)
+stability <- simulate_roles(cd_tbl, unknown_tbl) |>
+  left_join(select(cd_tbl, borough, cd, role, label), by = c("borough", "cd"))
+
+n_stable_exp <- sum(stability$role == "Exporter" & stability$p_exporter >= 0.9)
+n_stable_abs <- sum(stability$role == "Absorber" & stability$p_absorber >= 0.9)
+flipped <- stability |>
+  filter(role == "Balanced", p_exporter >= 0.9 | p_absorber >= 0.9) |>
+  pull(label)
+```
+
+The labels mostly hold up. Of the `r n_role("Exporter")` exporters, `r n_stable_exp` keep that label in at least 90% of draws, and `r n_stable_abs` of the `r n_role("Absorber")` absorbers do. The ones that change are mostly close to a cutoff. `r length(flipped)` districts that the main analysis calls balanced are exporters or absorbers in at least 90% of draws.
+
+The borough-level result is less certain (@tbl-boroughs). Queens has the largest pool of unmapped residents relative to its mapped ones, so including them lowers its LQ from `r round(filter(borough_tbl, borough == "Queens")$lq_mapped, 2)` to `r round(filter(borough_tbl, borough == "Queens")$lq_known, 2)`. It is still an absorber, but a weaker one. The Bronx moves from `r round(filter(borough_tbl, borough == "Bronx")$lq_mapped, 2)` to `r round(filter(borough_tbl, borough == "Bronx")$lq_known, 2)`, close to the 0.8 cutoff. So the direction of the Queens and Bronx results holds, but their size depends on where the unmapped residents came from.
+
+### 5.5 Change over time
+
+```{r}
+#| label: fig-trend
+#| fig-cap: "Each borough's share of the city's mapped-borough prior addresses and of its sheltered residents, December snapshots and September 2026."
+
+year_end_dates <- function(dates) {
+  dates <- sort(unique(dates))
+  dates[(month(dates) == 12 | dates == max(dates)) & dates >= as.Date("2018-12-01")]
+}
+
+by_borough <- function(df, value_col, series_name) {
+  df |>
+    filter(borough %in% BOROUGHS) |>
+    group_by(report_date, borough) |>
+    summarise(people = sum({{ value_col }}), .groups = "drop") |>
+    mutate(series = series_name)
+}
+
+keep  <- year_end_dates(shelter_long$report_date)
+trend <- bind_rows(
+  by_borough(origin_cls,   individuals, "Came from here"),
+  by_borough(shelter_long, people,      "Sheltered here")
+) |>
+  filter(report_date %in% keep) |>
+  group_by(report_date, series) |>
+  mutate(share = people / sum(people) * 100) |>
+  ungroup() |>
+  mutate(year = year(report_date), borough = factor(borough, levels = BOROUGHS))
+
+ggplot(trend, aes(year, share, color = series)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 1.8) +
+  facet_wrap(~ borough, nrow = 2) +
+  scale_color_manual(values = c("Came from here" = "#d95f02", "Sheltered here" = "#1f77b4"),
+                     name = NULL) +
+  scale_x_continuous(breaks = seq(2019, 2026, 2)) +
+  labs(x = NULL, y = "% of city total") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top", strip.text = element_text(face = "bold"))
+
+lead_year <- trend |>
+  filter(series == "Sheltered here") |>
+  select(year, borough, share) |>
+  pivot_wider(names_from = borough, values_from = share) |>
+  filter(Queens > pmax(Bronx, Brooklyn, Manhattan, `Staten Island`)) |>
+  pull(year) |>
+  min()
+
+q_growth <- trend |>
+  filter(series == "Sheltered here", borough == "Queens") |>
+  arrange(year) |>
+  summarise(r = last(people) / first(people)) |>
+  pull(r)
+```
+
+In @fig-trend, by 2026 the Queens line for sheltered residents is well above its line for prior addresses, and the Bronx's data shows the opposite. Queens first shelters more people than any other borough in `r lead_year`, and its count is about `r round(q_growth, 1)` times what it was in 2018. More and more homeless people are sheltered in Queens, while the Bronx supplies a large share of the demand.
+
+This change did not happen slowly. Most of the growth in Queens came in just a few years. The biggest Queens districts like Jamaica and Astoria rely heavily on hotels, and hotels can be added fast when the city needs more capacity. Therefore, a borough's shelter load can jump much faster than its share of origins.
+
+The Bronx, on the other hand, moved the other way. It used to shelter the most people, but now it mostly sends people to shelters in other boroughs. In other words, the gap between where people come from and where they are sheltered has grown over time.
+
+
+## 6. Limitations and future work
+
+**Incomplete origins.** About `r round(100 - pct_mapped)`% of residents cannot be placed in a district. So, if those people clustered in certain neighborhoods, the picture of our map could be totally different. A good recommendation and future step could be asking DHS why so many addresses are missing.
+
+**People and capacity.** The shelter table of our research counts people, not beds. A district may host few people because it has few beds or because its beds are empty. We could not find the exact number of beds by district.
+
+**Old population data.** The population figures are from 2010. Using 2020 Census counts would make the rates more accurate in fast-growing districts.
+
+## 7. Recommendations
+
+According to my final results, I would like to make some recommendations:
+
+1. Compare shares before opening a new site. Before a district gets a new shelter, the city should check whether area is already sheltering more people than it sends. Districts like Jamaica, Astoria and Jackson Heights already do. The comptroller audit found that 67 of 166 reviewed sites were placed in the areas that already had a high number of capacity, so this check would address a problem that already exist.
+
+2. Looking at exporter districts for new capacity could be a game changer. Districts such as East New York and Wakefield send far more people than they shelter mostly. More capacity closer to where residents lived could help them stay where they are actually from and where their families are and they can stay near their family, schools and work.
+
+3. In some districts a large share of residents are in hotels, which can open and close quickly and people could be in danger of not having shelter again. So, I think hotels could not count as shelter system but could help the system capacity until new ones are added.
+
+4. Data is the most important part in this matter to take an action and missing data could lead us in wrong direction. Fixing the missing data could be a game changer, about 49% of prior addresses cannot be placed in a district, and there is no public table of beds by districts. If DHS published both, this kind of analysis would be much more easy and reliable.
+
+## 8. Conclusion
+
+Finally, our team set out to understand how homelessness is spread across New York City's boroughs and how the city responds to that need. My part focused on where homeless households come from, and where they end up being sheltered. Many people could think that these two questions sound like the same one, but my results show they can tell very different stories.
+
+So, the main finding is that the place where someone loses their home and the place where they are sheltered often do not match. Many people are sheltered outside the neighborhood they came from. When we compared each district's share of prior addresses and its share of shelter residents, we found that there is a clear split. Some districts are exporters: many residents become homeless there, but few are sheltered in that area. Others are absorbers: they shelter far more people than they send to other areas. A neighborhood's shelter numbers do not just reflect its own homelessness. They could also reflect how much of the rest of the city's need it takes on.
+
+Moreover, homelessness is not spread evenly. A few districts are where most homeless people come from, and a few districts shelter most of them. Some districts show up on both sides of the list. Brownsville is the best example in this case. For its size, many of its residents become homeless and it also shelters a lot of people. Midtown also ranks high, but that is mostly because very few people live there, so even a small number of shelter residents makes its rate look big.
+
+At the borough level, Queens now carries the largest share of sheltered residents, led by Jamaica, Astoria and Jackson Heights. That was not always this way. In 2018 the Bronx sheltered the most people, but Queens has since taken the lead. This change shows that where the city shelters people can change quickly. Often this decision is driven by where space is available, such as hotels, rather than where people come from. The largest shelter districts also are not alike. Some depend mostly on traditional shelters, while others depend mostly on hotels and other facility types. So, a lot of shelter can mean very different things for a neighborhood and for the people living there.
+
+Therefore, these results connect directly to our team's overarching question about how New York City uses its homelessness resources. If shelter were placed where need comes from, shelters could line up with the districts that need them. However, it does not work this way. Some neighborhoods carry more than their share, while others carry very little. That pattern is not random. It reflects city decisions about where to open and reduce shelter spaces. After our research, knowing which districts are absorbing the most and which are exporting the most gives a starting point for planning where to add, move or reduce capacity.
+
+In the end, homelessness in New York City is not just about how many people need shelter. It is also about where they come from and where the city places these people. According to our research, we claim that those two things often do not match and a handful of neighborhoods carry much more than their share. Seeing this clearly is the first step toward a fairer system. The city could make its plan for shelter locations depending on where the real need comes from, so no single community is left to carry the city's load alone.
+
+## References
+
+- NYC Comptroller. (2023, November). *New York City fails to comply with Fair Share requirements for city services and facilities, new audit analysis by Comptroller Lander reveals* [Press release]. <https://comptroller.nyc.gov/newsroom/new-york-city-fails-to-comply-with-fair-share-requirements-for-city-services-and-facilities-new-audit-analysis-by-comptroller-lander-reveals/>
+- NYC Department of Homeless Services. (2026). *Associated Address by Borough and Community District* [Data set]. NYC Open Data. <https://data.cityofnewyork.us/d/ur7y-ziyb>
+- NYC Department of Homeless Services. (2026). *Individual Census by Borough, Community District, and Facility Type* [Data set]. NYC Open Data. <https://data.cityofnewyork.us/d/veav-vj3r>
+- NYC Department of City Planning. (n.d.). *New York City Population by Community Districts* [Data set]. NYC Open Data. <https://data.cityofnewyork.us/d/xi7c-iiu2>
+- NYC Department of City Planning. (n.d.). *Community Districts* [Boundary data]. NYC Open Data. <https://data.cityofnewyork.us/d/5crt-au7u>
+
+::: {.callout-note title="AI Usage Statement" collapse="true"}
+
+I used Claude, an AI assistant made by Anthropic, while working on this report. I used it to help me arrange my R code.
+
+:::
