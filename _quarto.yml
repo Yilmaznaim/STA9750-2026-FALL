@@ -1,26 +1,36 @@
 project:
   type: website
   output-dir: docs
+  render:
+    - "*.qmd"
+    - "!Test.qmd"
+    - "!test2.qmd"
+    - "!MPJ1-NAIM.qmd"
+  resources:
+    - Naim-Yilmaz-Resume.pdf
 
 website:
-  title: "STA 9750 Submission Material"
-  description:
-    Course Projects for STA 9750 at Baruch College
-  site-url: "https://Yilmaznaim.github.io/STA9750-2026-FALL/"
+  title: "Naim Yilmaz"
+  description: "Data and business analyst portfolio"
+  site-url: "https://yilmaznaim.github.io/STA9750-2026-FALL/"
   navbar:
     background: primary
     search: false
-    left:
-      - text: "Mini-Project #01"
-        href: mp01.qmd
-      - text: "Mini-Project #02"
-        href: mp02.qmd
-      - text: "Mini-Project #03"
-        href: mp03.qmd
-      - text: "Mini-Project #04"
-        href: mp04.qmd
-      - text: "Individual Report"
-        href: individual_report.qmd
+    right:
+      - text: "Home"
+        href: index.qmd
+      - text: "Projects"
+        menu:
+          - text: "NYC Homelessness"
+            href: individual_report.qmd
+          - text: "Netflix Viewing"
+            href: mp01.qmd
+          - text: "Green Transit"
+            href: mp02.qmd
+          - text: "Turkish America"
+            href: mp03.qmd
+      - text: "Resume"
+        href: Naim-Yilmaz-Resume.pdf
 
 format:
   html:
@@ -33,6 +43,7 @@ format:
     code-fold: true
     code-summary: "Show the code"
     code-copy: hover
+
 execute:
   message: false
   warning: false

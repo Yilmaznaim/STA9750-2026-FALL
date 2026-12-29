@@ -66,7 +66,7 @@ Only 35% of Netflix titles are available worldwide, but they bring in 52% of all
 ::: {.card-body}
 ### How Green Is US Public Transit? {.unlisted}
 
-By my estimate, riding New York City Transit instead of driving alone avoided about 947,000 metric tons of CO2 in a year.
+By my estimate, riding New York City Transit instead of driving alone avoided more than 946,000 metric tons of CO2 in a year.
 
 *R, APIs, emissions modeling*
 
@@ -95,15 +95,15 @@ About 7% of all Turkish Americans live in New York City. I mapped where, neighbo
 
 **Co-Founder & Managing Partner**, Lion's Milk Café, New York\
 [January 2025 – August 2026]{.text-muted}\
-Grew the business from \$200K to \$350K in value (75%) and exited.
+Grew the business 75% in value, from \$200K to \$350K, through pricing, revenue growth and better operations, then led it to a successful exit.
 
 **Financial Analyst Intern**, Strategy Room Consulting, New York\
 [May 2024 – January 2025]{.text-muted}\
-Built financial models and market assessments to support client decisions.
+Built financial models for 15 clients and automated Excel KPI dashboards, cutting reporting turnaround by 30%.
 
 **Assistant General Manager**, Ayza Wine & Chocolate Bar, New York\
 [September 2021 – May 2024]{.text-muted}\
-Managed over \$200K a month in revenue.
+Managed over \$250K a month in revenue and coordinated private events that brought in more than \$400K.
 
 ## Education
 
@@ -117,7 +117,7 @@ Baruch College, Zicklin School of Business\
 
 ## Skills
 
-**Data:** R, Python, SQL, Stata
+**Data:** R, Python, SQL, Quarto
 
 **Business:** Financial modeling, dashboards, Microsoft Excel, PowerPoint and Word
 
