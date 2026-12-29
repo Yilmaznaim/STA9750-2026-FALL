@@ -1,116 +1,126 @@
 ---
-title: "NAIM YILMAZ"
-format: "pdf"
+pagetitle: "Data & Business Analyst"
+description: "Data and business analyst in New York with a background in finance and entrepreneurship."
+toc: false
 ---
 
-[LinkedIn](https://linkedin.com/in/naim-yilmaz){.btn .btn-info target="_blank"} [Email](mailto:naimyilmaz11211@gmail.com){.btn .btn-outline-secondary}
+::: {.grid .align-items-center .my-4}
 
-![](NAIMPIC.jpg){.rounded-circle width="38%" fig-align="center"}
+::: {.g-col-12 .g-col-md-8}
 
-## *About Me*
+<h1 class="fw-bold mb-1">Naim Yilmaz</h1>
 
-Hello and welcome to my page. I'm Naim Yilmaz. I come from a background in finance and business, and I'm currently pursuing my Master's in AI and Business Analytics at Baruch College. Along the way, I've become really interested in how data and technology can help businesses make better decisions.
+[Data and business analyst in New York]{.fs-4 .text-muted}
 
-## *Education*
+I co-founded a café, grew its value from \$200K to \$350K, and sold it. Now I'm doing my master's in AI and Business Analytics at Baruch College, using R, Python and SQL to answer practical questions about cities, media and business.
 
-```{r}
-#| echo: false
-#| message: false
-#| warning: false
+[Resume](Naim-Yilmaz-Resume.pdf){.btn .btn-primary}
+[LinkedIn](https://linkedin.com/in/naim-yilmaz){.btn .btn-outline-primary}
+[GitHub](https://github.com/yilmaznaim){.btn .btn-outline-primary}
+[Email](mailto:naimyilmaz11211@gmail.com){.btn .btn-outline-primary}
 
-if(!require("leaflet")){
-    options(repos=c(CRAN="https://cloud.r-project.org"))
-    install.packages("leaflet")
-    stopifnot(require("leaflet"))
-}
+:::
 
-baruch_longitude <- -73.98333
-baruch_latitude  <- +40.74028
+::: {.g-col-12 .g-col-md-4}
+![](NAIMPIC.jpg){.rounded-circle width="220" fig-align="center" fig-alt="Portrait of Naim Yilmaz"}
+:::
 
-leaflet(width = "700px", height = "200px") |>
-  addTiles() |>
-  setView(baruch_longitude, baruch_latitude, zoom=17) |>
-  addPopups(baruch_longitude, baruch_latitude, 
-            "I am a Master's student at <b>Baruch College</b>!")
-```
+:::
 
-**Baruch College/CUNY, Zicklin School of Business** ,NY Master of Science, AI and Business Analytics
+## Projects
 
-**Baruch College/CUNY, Zicklin School of Business** ,NY Bacheolar of Business Administration, Finance
+::: {.grid}
 
-## *Work Experience*
+::: {.g-col-12}
+::: {.card .h-100}
+::: {.card-body}
+[Featured project]{.badge .bg-primary}
 
-I've built my career at the intersection of finance, operations, and entrepreneurship. I got my start managing over \$200K a month in revenue at Ayza Wine & Chocolate Bar, learning firsthand what it takes to keep a business running smoothly under pressure. From there, I moved into consulting as a Financial Analyst at Strategy Room Consulting, where I built financial models and market assessments that helped clients make smarter, faster decisions. But the experience that shaped me most was co-founding Lion's Milk Café taking it from a \$200K business to a \$350K valuation before a successful exit. Looking ahead, I'm eager to keep growing in the business analytics and finance field, combining the practical, real world decision making I've built over the years with the data and AI skills I'm developing now.
+### Where New York's Homeless Households Come From {.unlisted}
 
-## *LANGUAGE AND TECHNICAL SKILLS*
+Which neighborhoods do families in shelter come from, and which ones house them? Jamaica, Queens houses 10% of everyone in city shelters, but only 3.8% of shelter residents come from there. This is my individual part of a team project.
 
-**Computer:** Proficient in Microsoft Office Suite (Excel, Word, PowerPoint), Stata, Python, SQL
+*R, NYC Open Data, mapping, Monte Carlo simulation*
 
-**Languages:** Native in Turkish, Fluent in English, Basic French and Spanish
+[Read the report](individual_report.qmd){.btn .btn-primary .btn-sm}
+:::
+:::
+:::
 
-**Certifications:** Bloomberg Market Concepts, October 2024, Programming For Everybody (Python), University of Michigan, April 30 2024, Deloitte – Data Analytics Job Simulation, October 2025
+::: {.g-col-12 .g-col-md-4}
+::: {.card .h-100}
+::: {.card-body}
+### What the World Watches on Netflix {.unlisted}
 
-## Rent Problem In NY! (Final Project Idea)
+Only 35% of Netflix titles are available worldwide, but they bring in 52% of all hours viewed.
 
-*Rent is one of our biggest everyday concerns, and in New York, prices have been climbing steadily since 2020 often feeling like they're hitting the ceiling. What's striking is that even with rents this high, popular neighborhoods like Williamsburg, Greenpoint, and the West Village still have very few vacant apartments. That combination of high prices and extremely low vacancy makes this an especially compelling topic for our project: it's a real world case study in how supply and demand actually plays out in the housing market. If you are interested hit yes :) and please check below I've put medians of rent prices In NYC borough map*
+*R, web scraping, data cleaning*
 
-```{=html}
-<div class="text-center mt-4">
-  <p class="fw-bold">Interested in connecting?</p>
-  <button class="btn btn-info" onclick="showEmail()">Yes!</button>
-  <p id="emailReveal" class="mt-2"></p>
-</div>
+[View project](mp01.qmd){.btn .btn-outline-primary .btn-sm}
+:::
+:::
+:::
 
-<script>
-  function showEmail() {
-    document.getElementById("emailReveal").innerHTML =
-      'Reach me at: <a href="mailto:naimyilmaz11211@gmail.com">naimyilmaz11211@gmail.com</a>';
-  }
-</script>
-```
+::: {.g-col-12 .g-col-md-4}
+::: {.card .h-100}
+::: {.card-body}
+### How Green Is US Public Transit? {.unlisted}
 
-```{r}
-#| echo: false
-#| message: false
-#| warning: false
+By my estimate, riding New York City Transit instead of driving alone avoided about 947,000 metric tons of CO2 in a year.
 
-library(leaflet)
+*R, APIs, emissions modeling*
 
-boroughs <- data.frame(
-  name = c("Manhattan", "Brooklyn", "Queens", "The Bronx", "Staten Island"),
-  lat  = c(40.7831, 40.6782, 40.7282, 40.8448, 40.5795),
-  lng  = c(-73.9712, -73.9442, -73.7949, -73.8648, -74.1502),
-  median_rent = c(5117, 4054, 3561, 3171, 2200)
-)
+[View project](mp02.qmd){.btn .btn-outline-primary .btn-sm}
+:::
+:::
+:::
 
-pal <- colorNumeric(palette = "YlOrRd", domain = boroughs$median_rent)
+::: {.g-col-12 .g-col-md-4}
+::: {.card .h-100}
+::: {.card-body}
+### Mapping Turkish America {.unlisted}
 
-leaflet(boroughs) |>
-  addProviderTiles(providers$CartoDB.Positron) |>
-  setView(lng = -73.95, lat = 40.71, zoom = 10) |>
-  addCircleMarkers(
-    lng = ~lng, lat = ~lat,
-    radius = ~median_rent / 250,
-    color = ~pal(median_rent),
-    fillOpacity = 0.8,
-    stroke = FALSE,
-    label = ~paste0(name, ": $", format(median_rent, big.mark = ","), "/mo"),
-    labelOptions = labelOptions(noHide = FALSE, direction = "top")
-  ) |>
-  addLegend(
-    position = "bottomright",
-    pal = pal, values = ~median_rent,
-    title = "Median Rent",
-    labFormat = labelFormat(prefix = "$")
-  )
-```
+About 7% of all Turkish Americans live in New York City. I mapped where, neighborhood by neighborhood.
 
+*R, Census data, mapping*
 
-```{r}
-#| include: false
-1+1
-```
+[View project](mp03.qmd){.btn .btn-outline-primary .btn-sm}
+:::
+:::
+:::
 
-------------------------------------------------------------------------
+:::
 
-Last Updated: `r format(Sys.time(), "%A %m %d, %Y at %H:%M%p")`
+## Experience
+
+**Co-Founder & Managing Partner**, Lion's Milk Café, New York\
+[January 2025 – August 2026]{.text-muted}\
+Grew the business from \$200K to \$350K in value (75%) and exited.
+
+**Financial Analyst Intern**, Strategy Room Consulting, New York\
+[May 2024 – January 2025]{.text-muted}\
+Built financial models and market assessments to support client decisions.
+
+**Assistant General Manager**, Ayza Wine & Chocolate Bar, New York\
+[September 2021 – May 2024]{.text-muted}\
+Managed over \$200K a month in revenue.
+
+## Education
+
+**Master of Science, AI and Business Analytics**\
+Baruch College, Zicklin School of Business\
+[Expected December 2027]{.text-muted}
+
+**Bachelor of Business Administration, Finance**\
+Baruch College, Zicklin School of Business\
+[June 2024]{.text-muted}
+
+## Skills
+
+**Data:** R, Python, SQL, Stata
+
+**Business:** Financial modeling, dashboards, Microsoft Excel, PowerPoint and Word
+
+**Languages:** Turkish (native), English (fluent), French and Spanish (basic)
+
+**Certifications:** Bloomberg Market Concepts (2024), Programming for Everybody in Python, University of Michigan (2024), Deloitte Data Analytics Job Simulation (2025)
