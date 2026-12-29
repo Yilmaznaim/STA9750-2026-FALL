@@ -1,0 +1,40 @@
+/* Homepage: center the content so both sides are even */
+body.fullcontent main.content {
+  grid-column: 1 / -1 !important;
+  width: calc(100% - 3rem);
+  max-width: 960px;
+  margin-left: auto !important;
+  margin-right: auto !important;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+/* Homepage: hide the empty sidebar that sits over the content */
+body.fullcontent #quarto-sidebar,
+body.fullcontent #quarto-sidebar-glass { display: none !important; }
+
+/* Homepage: close the gap between the name and the intro */
+body.fullcontent #title-block-header { margin-bottom: 0; }
+body.fullcontent main .grid.my-4 { margin-top: 0 !important; }
+
+/* Project cards: line up the buttons at the bottom */
+.card .card-body { display: flex; flex-direction: column; }
+.card .card-body > p:last-child { margin-top: auto; margin-bottom: 0; }
+.card .card-body h3 { margin-top: 0.5rem; }
+
+/* Tablets: project pages use the full width */
+@media (min-width: 768px) and (max-width: 991.98px) {
+  body:not(.fullcontent) main.content {
+    grid-column: 1 / -1 !important;
+    margin-left: 3rem !important;
+    margin-right: 3rem !important;
+  }
+}
+
+/* Phones: wide tables and charts scroll inside the page */
+@media (max-width: 767.98px) {
+  main .cell-output-display { overflow-x: auto; }
+}
+
+/* Long links wrap instead of running off the screen */
+main a.uri { overflow-wrap: anywhere; }
